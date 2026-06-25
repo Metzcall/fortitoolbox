@@ -197,16 +197,21 @@ RAW_MAX_LINES = 500
 RAW_MAX_CHARS = 60_000
 
 
-def _raw_block(raw: str):
+def _raw_block(raw: str, tail: bool = False):
+    # tail=True keeps the END of the output -- append-ordered logs (crash log,
+    # config-error log, SLA transition log) put the newest lines last, so the
+    # tail is what the operator wants, not the oldest 500 lines.
     lines = raw.splitlines()
+    total = len(lines)
     note = None
-    if len(lines) > RAW_MAX_LINES:
-        note = (f"Showing first {RAW_MAX_LINES:,} of {len(lines):,} lines — "
+    if total > RAW_MAX_LINES:
+        lines = lines[-RAW_MAX_LINES:] if tail else lines[:RAW_MAX_LINES]
+        where = "last" if tail else "first"
+        note = (f"Showing {where} {RAW_MAX_LINES:,} of {total:,} lines — "
                 "full output via Copy for LLM / Report.")
-        lines = lines[:RAW_MAX_LINES]
     text = "\n".join(lines)
     if len(text) > RAW_MAX_CHARS:
-        text = text[:RAW_MAX_CHARS]
+        text = text[-RAW_MAX_CHARS:] if tail else text[:RAW_MAX_CHARS]
         note = note or "Output truncated for display — full output via Copy for LLM / Report."
     if note:
         ui.label(note).classes("text-xs").style(f"color:{MUTED}")
@@ -247,11 +252,11 @@ def _render_card(check: dict):
             exp = ui.expansion("Raw output").classes("w-full ftb-mono").props("dense")
             built = {"done": False}
 
-            def _fill(e, exp=exp, raw=r.raw, built=built):
+            def _fill(e, exp=exp, raw=r.raw, built=built, tail=bool(check.get("raw_tail"))):
                 if e.value and not built["done"]:
                     built["done"] = True
                     with exp:
-                        _raw_block(raw)
+                        _raw_block(raw, tail=tail)
             exp.on_value_change(_fill)
 
 

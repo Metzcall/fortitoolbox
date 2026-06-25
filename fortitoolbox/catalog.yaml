@@ -69,6 +69,7 @@ checks:
     cmds: ["diagnose debug crashlog read"]
     privilege: sysdiag
     verify: true
+    raw_tail: true   # append-ordered log: show the NEWEST lines in Raw output
     kits: [full]
 
   - id: config_error_log
@@ -78,6 +79,7 @@ checks:
     cmds: ["diagnose debug config-error-log read"]
     privilege: sysdiag
     verify: true
+    raw_tail: true   # append-ordered log: show the NEWEST lines in Raw output
     kits: [full]
 
   # ---------------- Certificates ----------------
@@ -162,6 +164,7 @@ checks:
     cmds: ["diagnose sys sdwan sla-log"]
     privilege: sysdiag
     verify: true
+    raw_tail: true   # append-ordered log: show the NEWEST lines in Raw output
     kits: [full]
 
   # ---------------- VPN ----------------
