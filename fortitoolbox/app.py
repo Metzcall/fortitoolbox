@@ -197,22 +197,64 @@ RAW_MAX_LINES = 500
 RAW_MAX_CHARS = 60_000
 
 
+_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}")
+
+
+def _group_blocks(lines):
+    """Group consecutive lines into blocks by their timestamp. A multi-line
+    crash (signal + register dump + backtrace, all stamped the same second) stays
+    one block; continuation lines with no timestamp (e.g. wrapped dissector stats)
+    attach to the current block. Single-stamp entries are their own block."""
+    blocks, cur, cur_ts = [], [], None
+    for l in lines:
+        m = _TS_RE.search(l)
+        ts = m.group(0) if m else None
+        if ts is not None and cur and ts != cur_ts:
+            blocks.append(cur)
+            cur = []
+        cur.append(l)
+        if ts is not None:
+            cur_ts = ts
+    if cur:
+        blocks.append(cur)
+    return blocks
+
+
 def _raw_block(raw: str, tail: bool = False):
-    # tail=True keeps the END of the output -- append-ordered logs (crash log,
-    # config-error log, SLA transition log) put the newest lines last, so the
-    # tail is what the operator wants, not the oldest 500 lines.
+    # tail=True: append-ordered logs (crash log, config-error log, SLA log) put
+    # the newest entries LAST. Reverse by BLOCK (not by line) so the most recent
+    # crash is at the top while each crash's backtrace stays in natural order.
     lines = raw.splitlines()
     total = len(lines)
     note = None
-    if total > RAW_MAX_LINES:
-        lines = lines[-RAW_MAX_LINES:] if tail else lines[:RAW_MAX_LINES]
-        where = "last" if tail else "first"
-        note = (f"Showing {where} {RAW_MAX_LINES:,} of {total:,} lines — "
-                "full output via Copy for LLM / Report.")
-    text = "\n".join(lines)
-    if len(text) > RAW_MAX_CHARS:
-        text = text[-RAW_MAX_CHARS:] if tail else text[:RAW_MAX_CHARS]
-        note = note or "Output truncated for display — full output via Copy for LLM / Report."
+    if tail:
+        blocks = _group_blocks(lines)
+        blocks.reverse()                     # newest block first
+        shown = []
+        for b in blocks:
+            if shown and len(shown) + len(b) > RAW_MAX_LINES:
+                break
+            shown.extend(b)
+        if not shown and blocks:             # newest block alone exceeds the cap
+            shown = blocks[0][:RAW_MAX_LINES]
+        if len(shown) < total:
+            note = (f"Newest {len(shown):,} of {total:,} lines, most recent first — "
+                    "full output via Copy for LLM / Report.")
+        elif total > 1:
+            note = "Most recent first."
+        text = "\n".join(shown)
+        if len(text) > RAW_MAX_CHARS:        # newest is at the top -> keep the head
+            text = text[:RAW_MAX_CHARS]
+            note = (note or "") + " (display truncated)"
+    else:
+        if total > RAW_MAX_LINES:
+            lines = lines[:RAW_MAX_LINES]
+            note = (f"Showing first {RAW_MAX_LINES:,} of {total:,} lines — "
+                    "full output via Copy for LLM / Report.")
+        text = "\n".join(lines)
+        if len(text) > RAW_MAX_CHARS:
+            text = text[:RAW_MAX_CHARS]
+            note = note or "Output truncated for display — full output via Copy for LLM / Report."
     if note:
         ui.label(note).classes("text-xs").style(f"color:{MUTED}")
     ui.code(text).classes("w-full ftb-mono text-xs")
