@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 import re
 import threading
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import yaml
 
@@ -30,22 +30,43 @@ class Engine:
         self.active_vdom: Optional[str] = None
         self._lock = threading.Lock()  # serialize device access (single SSH channel)
         self.checks = {c["id"]: c for c in self.catalog["checks"]}
+        # Optional sink: called with each command string just before it runs, so
+        # the UI can stream a live command log during a sweep. Set by the caller.
+        self.log_cb: Optional[Callable[[str], None]] = None
+
+    def _emit(self, line: str) -> None:
+        if self.log_cb:
+            try:
+                self.log_cb(line)
+            except Exception:
+                pass
 
     # -- lifecycle ----------------------------------------------------------
-    def connect_and_probe(self, force_sysdiag: Optional[bool] = None) -> DeviceInfo:
+    def connect_and_probe(self, force_sysdiag: Optional[bool] = None,
+                          progress: Optional[Callable[[str], None]] = None) -> DeviceInfo:
+        def _p(msg: str) -> None:
+            if progress:
+                try:
+                    progress(msg)
+                except Exception:
+                    pass
+        _p("Authenticating…")
         self.conn.connect()
+        _p("Reading system status…")
         if hasattr(self.conn, "device_info"):
             self.device = self.conn.device_info()
         if self.device.sysdiag_enabled is None:
             if force_sysdiag is not None:
-                # Operator asserts capability -> skip the (interactive) probe.
+                # Operator asserts capability -> skip the probe.
                 self.device.sysdiag_enabled = force_sysdiag
             else:
+                _p("Checking diagnose access…")
                 try:
                     self.device.sysdiag_enabled = self.conn.probe_sysdiag()
                 except Exception:
                     self.device.sysdiag_enabled = False
         if self.device.vdom_mode and not self.device.vdoms:
+            _p("Enumerating VDOMs…")
             try:
                 self.device.vdoms = self._enumerate_vdoms()
             except Exception:
@@ -105,6 +126,7 @@ class Engine:
             for item in meta["cmds"]:
                 cmd, cscope, optional = self._cmd_item(item, check_scope)
                 cmd = self._fill(cmd)
+                self._emit(f"$ {cmd}")
                 txt = self.conn.run(cmd, scope=cscope, vdom=self.active_vdom)
                 out[cmd] = txt
                 if not optional:
@@ -114,6 +136,7 @@ class Engine:
                 phys = out.get("get system interface physical", "")
                 for port in re.findall(r"name:\s*(\S+)", phys):
                     c = f"diagnose hardware deviceinfo nic {port}"
+                    self._emit(f"$ {c}")
                     out[c] = self.conn.run(c, scope=check_scope, vdom=self.active_vdom)
         except Exception as exc:  # noqa: BLE001
             r = CheckResult(check_id, module, title, status=Status.ERROR)
@@ -140,6 +163,15 @@ class Engine:
     def run_many(self, check_ids: List[str]) -> List[CheckResult]:
         with self._lock:
             return [self.run_check(cid) for cid in check_ids]
+
+    def run_guarded(self, cmd: str, scope=None, vdom=None) -> str:
+        """One-off device command serialized against run_many() on the SAME
+        lock. The connector holds a single SSH channel that is NOT thread-safe;
+        background UI helpers (e.g. auth-server enumeration) must route through
+        here so they never read/write the channel concurrently with a sweep --
+        otherwise the two desync and each blocks until read_timeout."""
+        with self._lock:
+            return self.conn.run(cmd, scope=scope, vdom=vdom)
 
     @staticmethod
     def _cmd_item(item, default_scope):

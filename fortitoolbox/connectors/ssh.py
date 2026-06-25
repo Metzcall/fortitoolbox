@@ -70,6 +70,15 @@ class SSHConnector(Connector):
             host=self.host, username=self.username, password=self.password,
             port=self.port, conn_timeout=self.timeout, fast_cli=False,
             ssh_strict=self.verify_host_key, system_host_keys=self.verify_host_key,
+            # Disable netmiko's command-echo verification. With a read-only admin
+            # we leave FortiOS in --More-- paging (see disable_paging override); the
+            # pager's ANSI/repaint artefacts corrupt the echoed command line, so
+            # netmiko's cmd_verify step -- read_until_pattern(re.escape(command)),
+            # which runs BEFORE our expect_string -- times out on every command
+            # ("Pattern not detected: 'get\\ system\\ status'"). We supply an
+            # explicit expect_string and consume the pager ourselves in
+            # _run_paged(), so echo verification is redundant here.
+            global_cmd_verify=False,
         )
 
     def close(self) -> None:

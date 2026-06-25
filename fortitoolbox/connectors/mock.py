@@ -156,6 +156,12 @@ Health Check(ISP2_PING):
 npu_session_count=15012
 total_session=18422
 """,
+    # Capability probe (does this account have system-diagnostics?). Must be a
+    # NON-INTERACTIVE diagnose read -- see Connector.probe_sysdiag.
+    "diagnose sys session stat": """misc info:  session_count=18422 setup_rate=312 exp_count=0 clash=0
+        memory_tension_drop=0 ephemeral=0/131072 removeable=0
+npu_session_count=15012
+""",
     "diagnose firewall iprope show 100004 0": """idx=1 pkts/bytes=204812/30551222 hit count:18422 first:2026-04-29 last:2026-06-09
 idx=2 pkts/bytes=11920/9912233 hit count:3847 first:2026-05-01 last:2026-06-09
 idx=7 pkts/bytes=0/0 hit count:0 first: last:

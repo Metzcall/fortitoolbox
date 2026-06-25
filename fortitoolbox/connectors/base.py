@@ -43,7 +43,12 @@ class Connector:
 
     # capability probe: can this account run diagnose (system-diagnostics)?
     def probe_sysdiag(self) -> bool:
-        out = self.run("diagnose sys top 1 1")
+        # Must be a NON-INTERACTIVE, instant diagnose read. `diagnose sys top`
+        # streams and refreshes until you press 'q', so it never returns a
+        # prompt -- it hung the connect on read_timeout (~90s) on every login.
+        # `diagnose sys session stat` is one-shot and gated by the same
+        # system-diagnostics privilege. (Validate on your FortiOS build.)
+        out = self.run("diagnose sys session stat")
         bad = ("permission" in out.lower() or "unknown action" in out.lower()
                or "command parse error" in out.lower() or out.strip() == "")
         return not bad
