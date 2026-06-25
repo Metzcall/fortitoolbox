@@ -189,6 +189,30 @@ def _lamp(color: str):
     ui.element("div").classes("ftb-lamp").style(f"background:{color};color:{color}")
 
 
+# Cap what we paint into a Raw-output panel. Some checks (e.g. crash-log read)
+# return thousands of lines; dumping all of them into one ui.code() builds a
+# DOM the browser can't handle and the tab freezes. The full text is preserved
+# on the CheckResult for Copy-for-LLM / Report -- only the on-screen view is cut.
+RAW_MAX_LINES = 500
+RAW_MAX_CHARS = 60_000
+
+
+def _raw_block(raw: str):
+    lines = raw.splitlines()
+    note = None
+    if len(lines) > RAW_MAX_LINES:
+        note = (f"Showing first {RAW_MAX_LINES:,} of {len(lines):,} lines — "
+                "full output via Copy for LLM / Report.")
+        lines = lines[:RAW_MAX_LINES]
+    text = "\n".join(lines)
+    if len(text) > RAW_MAX_CHARS:
+        text = text[:RAW_MAX_CHARS]
+        note = note or "Output truncated for display — full output via Copy for LLM / Report."
+    if note:
+        ui.label(note).classes("text-xs").style(f"color:{MUTED}")
+    ui.code(text).classes("w-full ftb-mono text-xs")
+
+
 def _render_card(check: dict):
     r = S.results.get(check["id"])
     status = r.status if r else None
@@ -218,8 +242,17 @@ def _render_card(check: dict):
                 for k, v in r.metrics:
                     ui.label(f"{k}: {v}").classes("ftb-chip")
         if r and r.raw.strip():
-            with ui.expansion("Raw output").classes("w-full ftb-mono").props("dense"):
-                ui.code(r.raw).classes("w-full ftb-mono text-xs")
+            # Build the (capped) raw block lazily on first expand: collapsed cards
+            # then carry no heavy DOM, and a huge output never renders until asked.
+            exp = ui.expansion("Raw output").classes("w-full ftb-mono").props("dense")
+            built = {"done": False}
+
+            def _fill(e, exp=exp, raw=r.raw, built=built):
+                if e.value and not built["done"]:
+                    built["done"] = True
+                    with exp:
+                        _raw_block(raw)
+            exp.on_value_change(_fill)
 
 
 @ui.refreshable
