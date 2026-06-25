@@ -435,25 +435,76 @@ def _sdwan(meta, out, dev):
 def _crashlog(meta, out, dev):
     raw = _first(out)
     r = CheckResult(meta["id"], meta["module"], meta["title"], raw=raw)
-    entries = [l for l in raw.splitlines() if re.match(r"\s*\d+:\s", l)]
+    lines = raw.splitlines()
+    log_lines = [l for l in lines if re.match(r"\s*\d+:\s", l)]
+
+    # `diagnose debug crashlog read` numbers EVERY line and one crash emits dozens
+    # (register dump + backtrace), so a raw line count is meaningless. There are
+    # also TWO distinct event classes, and conflating them hides the real story:
+    #
+    #   * a true CRASH = "application <proc> ..." followed by
+    #     "*** signal N (...) received ***" + a backtrace. These are the serious
+    #     ones (e.g. ipsengine segfaulting). Signal line carries the signal;
+    #     the process name is on the preceding "application" line.
+    #   * "the killed daemon is /bin/<proc>: status=0x.." = a daemon death/
+    #     restart. status=0x0 is usually a clean stop. Very noisy; secondary.
+    crashes: Dict[str, int] = {}     # proc -> segfault/signal crash count
+    sigs: Dict[int, int] = {}
+    killed: Dict[str, int] = {}      # proc -> daemon death/restart count
+    last_app = None
+    for l in lines:
+        a = re.search(r"\bapplication\s+([\w.\-]+)", l)
+        if a:
+            last_app = a.group(1)
+        s = re.search(r"\bsignal\s+(\d+)\b.*received", l)
+        if s:
+            proc = last_app or "unknown"
+            crashes[proc] = crashes.get(proc, 0) + 1
+            sigs[int(s.group(1))] = sigs.get(int(s.group(1)), 0) + 1
+            last_app = None
+        k = re.search(r"the killed daemon is\s+(?:\S*/)?([\w.\-]+)", l)
+        if k:
+            killed[k.group(1)] = killed.get(k.group(1), 0) + 1
+
+    n_crashes, n_killed = sum(crashes.values()), sum(killed.values())
     stamps = re.findall(r"(\d{4}-\d{2}-\d{2})\s+\d{2}:\d{2}:\d{2}", raw)
     dates = sorted({d for d in (_parse_date(x) for x in stamps) if d}, reverse=True)
-    if not entries and not dates:
+    newest = dates[0] if dates else None
+
+    def _top(d, n=3):
+        return sorted(d.items(), key=lambda kv: kv[1], reverse=True)[:n]
+
+    if not log_lines and not dates:
         r.status, r.headline = Status.PASS, "Crash log empty"
         return r
-    if not dates:
-        r.m("Crash entries", len(entries))
-        r.status, r.headline = Status.WARN, f"{len(entries)} crash entries (no parseable date)"
-        return r
-    newest = dates[0]
-    age = (_now(dev) - newest).days
-    r.m("Crash entries", len(entries))
-    r.m("Most recent", newest.strftime("%Y-%m-%d"))
-    r.m("Age", f"{age}d")
-    if age <= 7:
-        r.status, r.headline = Status.FAIL, f"Recent crash(es) - newest {age}d ago"
-    else:
-        r.status, r.headline = Status.WARN, f"{len(entries)} crash entries, newest {age}d ago"
+
+    if crashes:
+        r.m("Crashes", f"{n_crashes:,}")
+        r.m("Top", ", ".join(f"{p} ×{c:,}" for p, c in _top(crashes)))
+    if sigs:
+        names = {4: "SIGILL", 6: "SIGABRT", 8: "SIGFPE", 9: "SIGKILL", 11: "SIGSEGV"}
+        dom = _top(sigs, 1)[0][0]
+        r.m("Signal", f"{dom} {names.get(dom, '')}".strip())
+    if killed:
+        r.m("Daemon restarts", f"{n_killed:,}")
+        r.m("Top restarts", ", ".join(f"{p} ×{c:,}" for p, c in _top(killed)))
+    if newest:
+        r.m("Most recent", newest.strftime("%Y-%m-%d"))
+        r.m("Age", f"{(_now(dev) - newest).days}d")
+
+    if n_crashes:                       # real crashes drive severity
+        proc = _top(crashes, 1)[0][0]
+        when = f", newest {(_now(dev) - newest).days}d ago" if newest else ""
+        r.status = Status.FAIL if (newest and (_now(dev) - newest).days <= 7) else Status.WARN
+        r.headline = (f"{proc} crashing — {n_crashes:,} crash"
+                      + ("es" if n_crashes != 1 else "") + when)
+    elif n_killed:                      # only daemon restarts, no segfaults
+        r.status = Status.WARN
+        r.headline = f"{n_killed:,} daemon restarts (no segfaults); {_top(killed, 1)[0][0]} most frequent"
+    else:                               # unrecognized format -> never read as 0
+        r.m("Log lines", f"{len(log_lines):,}")
+        r.status = Status.WARN
+        r.headline = f"{len(log_lines):,} crash-log lines (format not recognized)"
     return r
 
 
