@@ -99,8 +99,22 @@ ipv4 server(pool.ntp.org) 91.189.94.4 -- reachable(0xff)  selected
 Total HD logging space: 54000MB
 Used HD logging space: 9123MB (16.9%)
 """,
-    "diagnose debug crashlog read": """1: 2026-05-12 03:14:21 the killed daemon is /bin/wad: status=0x0
-2: 2026-05-12 03:14:21 application wad pid 1234 exit ...
+    "diagnose debug crashlog read": """1: 2026-06-22 19:50:47 the killed daemon is /bin/fortimq: status=0x0
+2: 2026-06-22 19:50:47 the killed daemon is /bin/cloudapid: status=0x0
+3: 2026-06-22 19:50:47 the killed daemon is /bin/updated: status=0x0
+4: 2026-06-22 19:50:47 the killed daemon is /bin/csfd: status=0xff00
+5: 2026-06-23 20:02:55 <10218> firmware FortiGate-201F v7.6.7,build3704,260601 (GA.M) (Release)
+6: 2026-06-23 20:02:55 <10218> application ipsengine 07.006.1187
+7: 2026-06-23 20:02:55 <10218> *** signal 11 (Segmentation fault) received ***
+8: 2026-06-23 20:02:55 <10218> Backtrace:
+9: 2026-06-23 20:02:55 <10218> [0x7fa9739b0d2f] => /data/lib/libips.so {0x7fa9731e6000}
+10: 2026-06-24 08:12:03 the killed daemon is /bin/fortimq: status=0x0
+11: 2026-06-24 09:55:55 <16727> application ipsengine 07.006.1187
+12: 2026-06-24 09:55:55 <16727> *** signal 11 (Segmentation fault) received ***
+13: 2026-06-24 09:55:55 <16727> Backtrace:
+14: 2026-06-24 10:55:58 ipsengine 07.006.1187 crashed 1 times. The latest crash was at 2026-06-24 09:55:55.
+Crash log interval is 3600 seconds
+Max crash log line number: 16384
 """,
     "diagnose debug config-error-log read": "",
     "get vpn certificate local detail": """== Local certificates ==
@@ -155,6 +169,12 @@ Health Check(ISP2_PING):
         memory_tension_drop=0 ephemeral=0/131072 removeable=0
 npu_session_count=15012
 total_session=18422
+""",
+    # Capability probe (does this account have system-diagnostics?). Must be a
+    # NON-INTERACTIVE diagnose read -- see Connector.probe_sysdiag.
+    "diagnose sys session stat": """misc info:  session_count=18422 setup_rate=312 exp_count=0 clash=0
+        memory_tension_drop=0 ephemeral=0/131072 removeable=0
+npu_session_count=15012
 """,
     "diagnose firewall iprope show 100004 0": """idx=1 pkts/bytes=204812/30551222 hit count:18422 first:2026-04-29 last:2026-06-09
 idx=2 pkts/bytes=11920/9912233 hit count:3847 first:2026-05-01 last:2026-06-09

@@ -42,6 +42,8 @@ HEAD = f"""
               font-family:'JetBrains Mono',monospace; }}
   .ftb-eyebrow {{ color:{MUTED}; font-size:11px; letter-spacing:2px; text-transform:uppercase; }}
   .ftb-lamp {{ width:11px; height:11px; border-radius:50%; box-shadow:0 0 8px currentColor; }}
+  .ftb-lamp.run {{ animation:ftbpulse 1s ease-in-out infinite; }}
+  @keyframes ftbpulse {{ 0%,100% {{ opacity:1; }} 50% {{ opacity:.2; }} }}
   .ftb-totop {{ position:fixed; bottom:22px; right:22px; z-index:2000; opacity:0;
                transition:opacity .2s; pointer-events:none; }}
   .ftb-totop.show {{ opacity:1; pointer-events:auto; }}
@@ -66,6 +68,9 @@ class State:
         self.secret_policy = "drop"   # drop | mask
         self.filter_status = None     # drill-down: show only this Status
         self.busy = False             # a run is in progress
+        self.running_id = None        # id of the check currently executing (live sweep)
+        self.run_log: List[str] = []  # live per-command log lines for the active run
+        self.connect_phase = ""       # live phase text shown while connecting
         self.console = None           # live SSH console session
         self.console_text = ""        # accumulated console output (for obfuscated copy)
         self.console_expert = False   # bypass the read-only denylist
@@ -184,32 +189,117 @@ def _lamp(color: str):
     ui.element("div").classes("ftb-lamp").style(f"background:{color};color:{color}")
 
 
+# Cap what we paint into a Raw-output panel. Some checks (e.g. crash-log read)
+# return thousands of lines; dumping all of them into one ui.code() builds a
+# DOM the browser can't handle and the tab freezes. The full text is preserved
+# on the CheckResult for Copy-for-LLM / Report -- only the on-screen view is cut.
+RAW_MAX_LINES = 500
+RAW_MAX_CHARS = 60_000
+
+
+_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}")
+
+
+def _group_blocks(lines):
+    """Group consecutive lines into blocks by their timestamp. A multi-line
+    crash (signal + register dump + backtrace, all stamped the same second) stays
+    one block; continuation lines with no timestamp (e.g. wrapped dissector stats)
+    attach to the current block. Single-stamp entries are their own block."""
+    blocks, cur, cur_ts = [], [], None
+    for l in lines:
+        m = _TS_RE.search(l)
+        ts = m.group(0) if m else None
+        if ts is not None and cur and ts != cur_ts:
+            blocks.append(cur)
+            cur = []
+        cur.append(l)
+        if ts is not None:
+            cur_ts = ts
+    if cur:
+        blocks.append(cur)
+    return blocks
+
+
+def _raw_block(raw: str, tail: bool = False):
+    # tail=True: append-ordered logs (crash log, config-error log, SLA log) put
+    # the newest entries LAST. Reverse by BLOCK (not by line) so the most recent
+    # crash is at the top while each crash's backtrace stays in natural order.
+    lines = raw.splitlines()
+    total = len(lines)
+    note = None
+    if tail:
+        blocks = _group_blocks(lines)
+        blocks.reverse()                     # newest block first
+        shown = []
+        for b in blocks:
+            if shown and len(shown) + len(b) > RAW_MAX_LINES:
+                break
+            shown.extend(b)
+        if not shown and blocks:             # newest block alone exceeds the cap
+            shown = blocks[0][:RAW_MAX_LINES]
+        if len(shown) < total:
+            note = (f"Newest {len(shown):,} of {total:,} lines, most recent first — "
+                    "full output via Copy for LLM / Report.")
+        elif total > 1:
+            note = "Most recent first."
+        text = "\n".join(shown)
+        if len(text) > RAW_MAX_CHARS:        # newest is at the top -> keep the head
+            text = text[:RAW_MAX_CHARS]
+            note = (note or "") + " (display truncated)"
+    else:
+        if total > RAW_MAX_LINES:
+            lines = lines[:RAW_MAX_LINES]
+            note = (f"Showing first {RAW_MAX_LINES:,} of {total:,} lines — "
+                    "full output via Copy for LLM / Report.")
+        text = "\n".join(lines)
+        if len(text) > RAW_MAX_CHARS:
+            text = text[:RAW_MAX_CHARS]
+            note = note or "Output truncated for display — full output via Copy for LLM / Report."
+    if note:
+        ui.label(note).classes("text-xs").style(f"color:{MUTED}")
+    ui.code(text).classes("w-full ftb-mono text-xs")
+
+
 def _render_card(check: dict):
     r = S.results.get(check["id"])
     status = r.status if r else None
-    color = LAMP.get(status, LAMP_DEFAULT)
+    running = S.running_id == check["id"]
+    color = ACCENT if running else LAMP.get(status, LAMP_DEFAULT)
     with ui.card().classes("ftb-card w-full p-4 gap-2"):
         with ui.row().classes("items-center gap-3 w-full no-wrap"):
-            _lamp(color)
+            ui.element("div").classes("ftb-lamp" + (" run" if running else "")) \
+                .style(f"background:{color};color:{color}")
             ui.label(check["title"]).classes("text-sm font-semibold")
             if check.get("verify"):
                 ui.label("verify-syntax").classes("ftb-chip")
             if check.get("privilege") == "sysdiag":
                 ui.label("diagnose").classes("ftb-chip")
             ui.space()
-            ui.button(icon="play_arrow",
-                      on_click=lambda c=check: run_ids([c["id"]], c["title"])) \
-                .props("flat dense round size=sm").tooltip("Run this check")
-            ui.label((status.value.upper() if status else "NOT RUN")).classes(
-                "ftb-mono text-xs").style(f"color:{color}")
+            if running:
+                ui.spinner(size="sm").style(f"color:{ACCENT}")
+            else:
+                ui.button(icon="play_arrow",
+                          on_click=lambda c=check: run_ids([c["id"]], c["title"])) \
+                    .props("flat dense round size=sm").tooltip("Run this check")
+            ui.label("RUNNING" if running else (status.value.upper() if status else "NOT RUN")) \
+                .classes("ftb-mono text-xs").style(f"color:{color}")
         ui.label(r.headline if r else "—").classes("text-xs").style(f"color:{MUTED}")
         if r and r.metrics:
             with ui.row().classes("gap-2 flex-wrap"):
                 for k, v in r.metrics:
                     ui.label(f"{k}: {v}").classes("ftb-chip")
         if r and r.raw.strip():
-            with ui.expansion("Raw output").classes("w-full ftb-mono").props("dense"):
-                ui.code(r.raw).classes("w-full ftb-mono text-xs")
+            # Build the (capped) raw block lazily on first expand: collapsed cards
+            # then carry no heavy DOM, and a huge output never renders until asked.
+            exp = ui.expansion("Raw output").classes("w-full ftb-mono").props("dense")
+            built = {"done": False}
+
+            def _fill(e, exp=exp, raw=r.raw, built=built, tail=bool(check.get("raw_tail"))):
+                if e.value and not built["done"]:
+                    built["done"] = True
+                    with exp:
+                        _raw_block(raw, tail=tail)
+            exp.on_value_change(_fill)
 
 
 @ui.refreshable
@@ -224,6 +314,27 @@ def module_panel(module: str):
             return
     for c in cs:
         _render_card(c)
+
+
+@ui.refreshable
+def run_log_panel():
+    """Live command log for the active sweep. Hidden until a run starts; the
+    engine pushes one '$ <cmd>' line per command and run_ids() appends the
+    per-check verdict, so the operator can watch the run progress in real time."""
+    if not (S.busy or S.run_log):
+        return
+    with ui.card().classes("ftb-card w-full p-3 gap-2"):
+        with ui.row().classes("items-center gap-2 w-full no-wrap"):
+            if S.busy:
+                ui.spinner(size="sm").style(f"color:{ACCENT}")
+            ui.label("RUN LOG").classes("ftb-eyebrow")
+            ui.space()
+            if not S.busy and S.run_log:
+                ui.button(icon="close",
+                          on_click=lambda: (S.run_log.clear(), run_log_panel.refresh())) \
+                    .props("flat dense round size=sm").tooltip("Clear log")
+        ui.code("\n".join(S.run_log[-60:]) or "—").classes("w-full ftb-mono text-xs") \
+            .style("max-height:220px; overflow:auto; white-space:pre-wrap")
 
 
 def _do_flow(filter_text, count, proto="any"):
@@ -338,6 +449,7 @@ async def _run_debug_flow(filter_text, count, proto="any"):
         ui.notify("Enter a target: an IP, a port, or both (e.g. 10.0.0.5,443)", type="warning"); return
     if S.flow_running:
         ui.notify("A flow trace is already running", type="warning"); return
+    client = ui.context.client   # flow_panel.refresh() below deletes the trigger button's slot
     S.flow_filter, S.flow_count, S.flow_proto = filter_text, int(count), proto
     S.flow_stop, S.flow_live_text, S.flow_live_packets = False, "", 0
     S.flow_lookup, S.flow_session = None, None
@@ -347,7 +459,8 @@ async def _run_debug_flow(filter_text, count, proto="any"):
         S.flow_result = await run.io_bound(_do_flow, filter_text, int(count), proto)
         S.flow_trace_idx = 0
     except Exception as exc:  # noqa: BLE001
-        ui.notify(f"Flow failed: {exc}", type="negative", multi_line=True)
+        with client:
+            ui.notify(f"Flow failed: {exc}", type="negative", multi_line=True)
     finally:
         S.flow_running = False
     flow_panel.refresh()
@@ -453,6 +566,7 @@ async def _run_sniffer(filter_text, count):
         ui.notify("Connect first", type="warning"); return
     if S.snf_running:
         ui.notify("A capture is already running", type="warning"); return
+    client = ui.context.client   # sniffer_panel.refresh() below deletes the trigger button's slot
     S.snf_filter, S.snf_count = filter_text, int(count)
     S.snf_stop, S.snf_live_text, S.snf_live_packets, S.snf_result = False, "", 0, None
     S.snf_running = True
@@ -460,7 +574,8 @@ async def _run_sniffer(filter_text, count):
     try:
         S.snf_result = await run.io_bound(_do_sniffer, filter_text or "any", int(count))
     except Exception as exc:  # noqa: BLE001
-        ui.notify(f"Sniffer failed: {exc}", type="negative", multi_line=True)
+        with client:
+            ui.notify(f"Sniffer failed: {exc}", type="negative", multi_line=True)
     finally:
         S.snf_running = False
     sniffer_panel.refresh()
@@ -613,7 +728,7 @@ def _auth_load_servers():
     for proto, cmd in ENUM_CMDS.items():
         try:
             out[proto] = parse_servers(
-                S.engine.conn.run(cmd, scope="vdom", vdom=S.engine.active_vdom))
+                S.engine.run_guarded(cmd, scope="vdom", vdom=S.engine.active_vdom))
         except Exception:
             out[proto] = []
     return out
@@ -665,14 +780,17 @@ async def _run_authtest(proto, server, user, pwd, scheme, fnbamd):
         ui.notify("Enter the test password", type="warning"); return
     if S.auth_running:
         ui.notify("A test is already running", type="warning"); return
+    client = ui.context.client   # auth_panel.refresh() below deletes the trigger button's slot
     S.auth_user, S.auth_server = user, server     # persist non-secret only
     S.auth_running = True
     auth_panel.refresh()
-    n = ui.notification("Testing authentication…", spinner=True, timeout=None)
+    with client:
+        n = ui.notification("Testing authentication…", spinner=True, timeout=None)
     try:
         S.auth_result = await run.io_bound(_do_authtest, proto, server, user, pwd, scheme, fnbamd)
     except Exception as exc:  # noqa: BLE001
-        ui.notify(f"Auth test failed: {exc}", type="negative", multi_line=True)
+        with client:
+            ui.notify(f"Auth test failed: {exc}", type="negative", multi_line=True)
     finally:
         S.auth_running = False
         n.dismiss()
@@ -850,28 +968,54 @@ def _refresh_all():
 
 # ---- actions ---------------------------------------------------------------
 async def do_connect(host, user, pwd, use_mock, dialog, use_vdom_demo=False, force_diag=False):
-    n = ui.notification("Connecting…", spinner=True, timeout=None)
+    # Snapshot the inputs BEFORE closing the dialog (its fields are destroyed on
+    # close), and validate up front so we never dismiss on an obviously bad form.
+    raw = (host.value or "").strip()
+    uname = (user.value or "").strip()
+    secret = pwd.value or ""
+    if not use_mock and not (raw and uname and secret):
+        ui.notify("Host, username and password are all required", type="warning")
+        return
+    # Anchor every UI element we create from here on to the page CLIENT, not the
+    # dialog's slot: closing the dialog (and later refresh()es) deletes that slot,
+    # and creating notifications/timers in a deleted slot raises "parent element
+    # has been deleted". `with client:` pushes the stable page content slot.
+    client = ui.context.client
+    dialog.close()   # dismiss immediately -- progress now lives in the main window
+    S.connect_phase = "Connecting…"
+    with client:
+        n = ui.notification("Connecting…", spinner=True, timeout=None)
+        # connect_and_probe runs in a worker thread; it pushes phase text onto S
+        # and this timer (main loop) repaints the notification -- safe cross-thread.
+        ticker = ui.timer(0.2, lambda: setattr(n, "message", S.connect_phase or "Connecting…"))
     try:
         if use_mock:
             S.engine = Engine(MockConnector(vdom=use_vdom_demo))
         else:
             from .connectors.ssh import SSHConnector
-            raw = (host.value or "").strip()
             mport = re.match(r"^(.*\S):(\d{1,5})$", raw)
             h, port = (mport.group(1), int(mport.group(2))) if mport else (raw, 22)
-            S.engine = Engine(SSHConnector(h, user.value, pwd.value, port=port))
+            S.engine = Engine(SSHConnector(h, uname, secret, port=port))
         force = True if force_diag else None
-        S.device = await run.io_bound(S.engine.connect_and_probe, force)
+        S.device = await run.io_bound(
+            S.engine.connect_and_probe, force,
+            progress=lambda m: setattr(S, "connect_phase", m))
         S.results.clear()
-        n.dismiss()
-        dialog.close()
         _refresh_all()
         S.auth_servers = None
-        ui.timer(0.5, _auth_servers_click, once=True)   # auto-populate auth-server dropdowns
-        ui.notify(f"Connected: {S.device.model} {S.device.version}", type="positive")
+        with client:
+            ui.timer(0.5, _auth_servers_click, once=True)   # auto-populate auth dropdowns
+            ui.notify(f"Connected: {S.device.model} {S.device.version}", type="positive")
     except Exception as exc:  # noqa: BLE001
+        with client:
+            ui.notify(f"Connection failed: {exc}", type="negative", multi_line=True)
+            # Re-open the dialog pre-filled (minus the password) so a typo or a
+            # transient failure doesn't force the operator to retype everything.
+            if not use_mock:
+                open_connect_dialog(prefill={"host": raw, "user": uname, "diag": force_diag})
+    finally:
+        ticker.cancel()
         n.dismiss()
-        ui.notify(f"Connection failed: {exc}", type="negative", multi_line=True)
 
 
 async def run_ids(ids: List[str], label: str):
@@ -879,34 +1023,72 @@ async def run_ids(ids: List[str], label: str):
         ui.notify("Connect first", type="warning"); return
     if S.busy:
         ui.notify("A run is already in progress", type="warning"); return
+    # Anchor created elements to the page client: run_ids is often invoked from a
+    # per-card ▶ button that lives inside module_panel, and the sweep refresh()es
+    # module_panel mid-run -- deleting that button's slot. Creating the spinner /
+    # final toast there would raise "parent element has been deleted".
+    client = ui.context.client
     S.busy = True
-    n = ui.notification(f"Running {label}…", spinner=True, timeout=None)
+    S.run_log = []
+    S.running_id = None
+    # Stream the engine's per-command log into the live panel. The callback fires
+    # from the io_bound worker thread; it only appends to a list (safe), and a
+    # ui.timer on the main loop repaints the panel while the run is in flight.
+    S.engine.log_cb = lambda line: S.run_log.append(line)
+    with client:
+        ticker = ui.timer(0.3, run_log_panel.refresh)
+        n = ui.notification(f"Running {label} (0/{len(ids)})…", spinner=True, timeout=None)
+    res: List[CheckResult] = []
     try:
-        res = await run.io_bound(S.engine.run_many, ids)
+        for i, cid in enumerate(ids, 1):
+            S.running_id = cid
+            S.run_log.append(f"▶ {S.engine.checks.get(cid, {}).get('title', cid)}")
+            n.message = f"Running {label} ({i}/{len(ids)})…"
+            module_panel.refresh(); run_log_panel.refresh()
+            # run_many() takes the engine lock per call, so it stays serialized
+            # against the background auth-server load on the shared SSH channel.
+            r = (await run.io_bound(S.engine.run_many, [cid]))[0]
+            S.results[r.id] = r
+            res.append(r)
+            S.running_id = None
+            S.run_log.append(
+                f"   = {r.status.value.upper()}" + (f" — {r.headline}" if r.headline else ""))
+            tally_board.refresh(); module_panel.refresh()
     finally:
+        ticker.cancel()
+        S.engine.log_cb = None
+        S.running_id = None
         S.busy = False
         n.dismiss()
-    for r in res:
-        S.results[r.id] = r
-    _refresh_all()
+    _refresh_all(); run_log_panel.refresh()
     fails = sum(1 for r in res if r.status == Status.FAIL)
     warns = sum(1 for r in res if r.status == Status.WARN)
     skips = sum(1 for r in res if r.status == Status.SKIPPED)
     tail = f", {skips} skipped (need diagnose)" if skips else ""
-    ui.notify(f"{label}: {fails} fail, {warns} warn{tail}",
-              type="negative" if fails else ("warning" if (warns or skips) else "positive"))
+    with client:
+        ui.notify(f"{label}: {fails} fail, {warns} warn{tail}",
+                  type="negative" if fails else ("warning" if (warns or skips) else "positive"))
 
 
-def open_connect_dialog():
+def open_connect_dialog(prefill=None):
+    prefill = prefill or {}
     with ui.dialog() as dialog, ui.card().classes("ftb-card p-5 gap-3").style("min-width:360px"):
         ui.label("Connect to FortiGate").classes("ftb-title")
         mock = ui.switch("Demo mode (simulated device)", value=False)
         vdom_demo = ui.switch("Simulate VDOMs (demo)", value=False)
         vdom_demo.bind_enabled_from(mock, "value")
-        diagcap = ui.switch("Account has diagnose (system-diagnostics)", value=False)
-        host = ui.input("Host / IP", placeholder="host  or  host:port  (default 22)").classes("w-full").props("dark dense outlined")
-        user = ui.input("Username (read-only)").classes("w-full").props("dark dense outlined")
+        host = ui.input("Host / IP", placeholder="host  or  host:port  (default 22)",
+                        value=prefill.get("host", "")).classes("w-full").props("dark dense outlined")
+        user = ui.input("Username (read-only)",
+                        value=prefill.get("user", "")).classes("w-full").props("dark dense outlined")
         pwd = ui.input("Password", password=True).classes("w-full").props("dark dense outlined")
+        diagcap = ui.switch("Account already has diagnose access",
+                            value=bool(prefill.get("diag"))) \
+            .tooltip("Optional. Leave OFF — the tool auto-detects diagnose access on "
+                     "connect. Turn ON only if you already know this account has "
+                     "`system-diagnostics enable`; it skips the probe and connects faster.")
+        ui.label("Leave the toggle off unless you know the account — it's auto-detected.") \
+            .classes("text-xs").style(f"color:{MUTED}")
         for f in (host, user, pwd):
             f.bind_enabled_from(mock, "value", lambda v: not v)
         pwd.on("keydown.enter", lambda: do_connect(
@@ -1136,6 +1318,8 @@ def build():
             ui.button("Report", icon="picture_as_pdf", on_click=_download_report).props("flat")
             ui.button("Console", icon="terminal",
                       on_click=lambda: (_ensure_console(), console_drawer.toggle())).props("flat")
+
+        run_log_panel()
 
         modules = [c["module"] for c in S.catalog["checks"]]
         modules = list(dict.fromkeys(modules))
